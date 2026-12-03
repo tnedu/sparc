@@ -82,6 +82,8 @@ Every user interface change should bump the JavaScript/interface version before 
 
 The frontend embeds the package version when `VITE_BUILD_VERSION` is unset or `local`. The packaged FastAPI app also exposes `frontend/public/app-version.json` through `/api/app-version` when no explicit `SPARC_BUILD_VERSION` is provided. Browser sessions check that endpoint at startup, once per minute, and whenever a tab becomes visible or focused; a version change reloads the page with cache-busting parameters so tabs left open across a deployment do not keep stale JavaScript.
 
+For HTTP 5xx responses or failed network requests, the browser displays the affected API path and UTC timestamp, plus a request reference when the gateway supplies one. It must not display raw upstream HTML error pages. Share these diagnostics with DevOps so they can correlate them with ingress and container logs.
+
 ## Stage And Production Promotion
 
 `develop` is the stage deployment branch. Production is deployed from the separate branch configured by DevOps. A production promotion must move the exact stage-tested commit SHA to that branch; do not rebuild production from an untested working tree or add production-only code changes.

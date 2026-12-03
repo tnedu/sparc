@@ -125,7 +125,7 @@ function laborCostReportQuery(fiscalYear: number, params: LaborCostReportParams)
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_BASE_URL}${path}`, {
+  const response = await fetchWithDiagnostics(path, {
     credentials: "include",
     headers: {
       "Content-Type": "application/json",
@@ -135,30 +135,30 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
 
   if (!response.ok) {
-    const message = await responseErrorMessage(response);
+    const message = await responseErrorMessage(response, path);
     throw new Error(message || `Request failed with ${response.status}`);
   }
   return response.json() as Promise<T>;
 }
 
 async function upload<T>(path: string, formData: FormData): Promise<T> {
-  const response = await fetch(`${API_BASE_URL}${path}`, {
+  const response = await fetchWithDiagnostics(path, {
     credentials: "include",
     method: "POST",
     body: formData,
   });
 
   if (!response.ok) {
-    const message = await responseErrorMessage(response);
+    const message = await responseErrorMessage(response, path);
     throw new Error(message || `Request failed with ${response.status}`);
   }
   return response.json() as Promise<T>;
 }
 
 async function download(path: string, fallbackFilename = "sparc-download"): Promise<{ blob: Blob; filename: string }> {
-  const response = await fetch(`${API_BASE_URL}${path}`, { credentials: "include" });
+  const response = await fetchWithDiagnostics(path, { credentials: "include" });
   if (!response.ok) {
-    const message = await responseErrorMessage(response);
+    const message = await responseErrorMessage(response, path);
     throw new Error(message || `Request failed with ${response.status}`);
   }
   const disposition = response.headers.get("Content-Disposition") ?? "";
@@ -167,16 +167,38 @@ async function download(path: string, fallbackFilename = "sparc-download"): Prom
   return { blob: await response.blob(), filename };
 }
 
-async function responseErrorMessage(response: Response): Promise<string> {
+async function fetchWithDiagnostics(path: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(`${API_BASE_URL}${path}`, init);
+  } catch {
+    throw new Error(`Could not reach SPARC for ${diagnosticPath(path)} at ${new Date().toISOString()} UTC. Please share this message with SPARC support.`);
+  }
+}
+
+async function responseErrorMessage(response: Response, path: string): Promise<string> {
   const text = await response.text();
+  if (response.status >= 500) {
+    const reference =
+      response.headers.get("x-request-id") ??
+      response.headers.get("x-correlation-id") ??
+      response.headers.get("x-azure-ref") ??
+      response.headers.get("x-ms-request-id");
+    const referenceText = reference ? ` Reference: ${reference}.` : "";
+    return `SPARC returned HTTP ${response.status} for ${diagnosticPath(path)} at ${new Date().toISOString()} UTC.${referenceText} Please share this message with SPARC support.`;
+  }
   if (!text) return "";
   try {
     const payload = JSON.parse(text) as { detail?: { message?: string } | string };
     if (typeof payload.detail === "string") return payload.detail;
     return payload.detail?.message ?? text;
   } catch {
-    return text;
+    return /^\s*</.test(text) ? `SPARC request to ${diagnosticPath(path)} failed with HTTP ${response.status}.` : text;
   }
+}
+
+function diagnosticPath(path: string): string {
+  const pathname = new URL(path, window.location.origin).pathname;
+  return pathname;
 }
 
 export const api = {
