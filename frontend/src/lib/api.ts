@@ -61,6 +61,7 @@ import type {
   RoadmapTicketMapPayload,
   RoadmapTicketMapResult,
   SyncRun,
+  SystemDiagnostics,
   SystemScanResult,
   TeamImportResult,
   TeamMember,
@@ -171,7 +172,9 @@ async function fetchWithDiagnostics(path: string, init: RequestInit): Promise<Re
   try {
     return await fetch(`${API_BASE_URL}${path}`, init);
   } catch {
-    throw new Error(`Could not reach SPARC for ${diagnosticPath(path)} at ${new Date().toISOString()} UTC. Please share this message with SPARC support.`);
+    const occurredAt = new Date().toISOString();
+    recordApiFailure({ kind: "network", path: diagnosticPath(path), occurred_at: occurredAt });
+    throw new Error(`Could not reach SPARC for ${diagnosticPath(path)} at ${occurredAt} UTC. Please share this message with SPARC support.`);
   }
 }
 
@@ -183,8 +186,16 @@ async function responseErrorMessage(response: Response, path: string): Promise<s
       response.headers.get("x-correlation-id") ??
       response.headers.get("x-azure-ref") ??
       response.headers.get("x-ms-request-id");
+    const occurredAt = new Date().toISOString();
+    recordApiFailure({
+      kind: "http",
+      path: diagnosticPath(path),
+      status: response.status,
+      occurred_at: occurredAt,
+      reference: reference ?? undefined,
+    });
     const referenceText = reference ? ` Reference: ${reference}.` : "";
-    return `SPARC returned HTTP ${response.status} for ${diagnosticPath(path)} at ${new Date().toISOString()} UTC.${referenceText} Please share this message with SPARC support.`;
+    return `SPARC returned HTTP ${response.status} for ${diagnosticPath(path)} at ${occurredAt} UTC.${referenceText} Please share this message with SPARC support.`;
   }
   if (!text) return "";
   try {
@@ -193,6 +204,50 @@ async function responseErrorMessage(response: Response, path: string): Promise<s
     return payload.detail?.message ?? text;
   } catch {
     return /^\s*</.test(text) ? `SPARC request to ${diagnosticPath(path)} failed with HTTP ${response.status}.` : text;
+  }
+}
+
+const API_FAILURES_STORAGE_KEY = "sparc.recent-api-failures.v1";
+
+export interface ApiFailureRecord {
+  kind: "http" | "network";
+  path: string;
+  status?: number;
+  occurred_at: string;
+  reference?: string;
+}
+
+function recordApiFailure(failure: ApiFailureRecord) {
+  try {
+    const current = getRecentApiFailures();
+    localStorage.setItem(API_FAILURES_STORAGE_KEY, JSON.stringify([failure, ...current].slice(0, 20)));
+  } catch {
+    // Keep request behavior independent of browser storage availability.
+  }
+}
+
+export function getRecentApiFailures(): ApiFailureRecord[] {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(API_FAILURES_STORAGE_KEY) ?? "[]");
+    if (!Array.isArray(value)) return [];
+    return value.filter(
+      (item): item is ApiFailureRecord =>
+        typeof item === "object" &&
+        item !== null &&
+        (item as ApiFailureRecord).kind !== undefined &&
+        typeof (item as ApiFailureRecord).path === "string" &&
+        typeof (item as ApiFailureRecord).occurred_at === "string",
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function clearRecentApiFailures() {
+  try {
+    localStorage.removeItem(API_FAILURES_STORAGE_KEY);
+  } catch {
+    // Storage may be disabled by the browser.
   }
 }
 
@@ -256,6 +311,7 @@ export const api = {
     });
     return request<SystemScanResult>(`/api/system-scan?${search.toString()}`);
   },
+  diagnostics: () => request<SystemDiagnostics>("/api/admin/diagnostics"),
   productSummary: (productRef: ProductRef, fiscalYear = DEFAULT_FISCAL_YEAR) =>
     request<ProductSummary>(`/api/products/${encodeURIComponent(String(productRef))}/summary?fiscal_year=${fiscalYear}`),
   productRoleBreakdown: (productRef: ProductRef, fiscalYear = DEFAULT_FISCAL_YEAR) =>

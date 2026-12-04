@@ -1,4 +1,4 @@
-import { DatabaseZap, FileSpreadsheet, Terminal, UserCog, Users, type LucideIcon } from "lucide-react";
+import { Activity, DatabaseZap, FileSpreadsheet, Terminal, UserCog, Users, type LucideIcon } from "lucide-react";
 import { Link, useSearchParams } from "react-router-dom";
 
 import { PageNav } from "../components/PageNav";
@@ -8,14 +8,16 @@ import { AdminTeamRosterPage } from "./AdminTeamRosterPage";
 import { IntegrationsPage } from "./IntegrationsPage";
 import { SystemScanPage } from "./SystemScanPage";
 import { AdminUsersPage } from "./AdminUsersPage";
+import { DiagnosticsPage } from "./DiagnosticsPage";
 
-type AdminTab = "jira" | "roster" | "users" | "data" | "scan";
+type AdminTab = "jira" | "roster" | "users" | "data" | "scan" | "diagnostics";
 
 const tabs: Array<{ key: AdminTab; label: string; href: string; icon: LucideIcon }> = [
   { key: "jira", label: "Jira", href: "/admin?tab=jira", icon: DatabaseZap },
   { key: "roster", label: "Team Roster", href: "/admin?tab=roster", icon: Users },
   { key: "users", label: "Users", href: "/admin?tab=users", icon: UserCog },
   { key: "scan", label: "System Scan", href: "/admin?tab=scan", icon: Terminal },
+  { key: "diagnostics", label: "Diagnostics", href: "/admin?tab=diagnostics", icon: Activity },
   { key: "data", label: "Admin Data", href: "/admin?tab=data", icon: FileSpreadsheet },
 ];
 
@@ -57,6 +59,8 @@ export function AdminPage() {
           <AdminUsersPage />
         ) : activeTab === "scan" ? (
           <SystemScanPage embedded />
+        ) : activeTab === "diagnostics" ? (
+          <DiagnosticsPage />
         ) : (
           <AdminDataPage embedded />
         )}
@@ -66,6 +70,6 @@ export function AdminPage() {
 }
 
 function adminTabFromParam(value: string | null): AdminTab {
-  if (value === "data" || value === "roster" || value === "scan" || value === "users") return value;
+  if (value === "data" || value === "roster" || value === "scan" || value === "users" || value === "diagnostics") return value;
   return "jira";
 }

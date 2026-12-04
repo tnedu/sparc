@@ -179,6 +179,35 @@ export interface SystemScanResult {
   output: string;
 }
 
+export interface SystemDiagnostics {
+  checked_at: string;
+  app: {
+    status: string;
+    environment: string;
+    version: string;
+  };
+  database: {
+    status: "ok" | "error";
+    latency_ms: number;
+  };
+  jira: {
+    configuration_status: "configured" | "incomplete";
+    missing_settings: string[];
+    automatic_sync_enabled: boolean;
+    automatic_sync_time: string;
+    automatic_sync_timezone: string;
+    scheduler_status: string;
+    recent_syncs: Array<{
+      status: string;
+      started_at: string;
+      completed_at: string | null;
+      imported_count: number;
+      skipped_count: number;
+      duration_seconds: number | null;
+    }>;
+  };
+}
+
 export interface ProductSummaryRow {
   product_id: number;
   product: string;

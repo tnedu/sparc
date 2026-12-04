@@ -84,6 +84,8 @@ The frontend embeds the package version when `VITE_BUILD_VERSION` is unset or `l
 
 For HTTP 5xx responses or failed network requests, the browser displays the affected API path and UTC timestamp, plus a request reference when the gateway supplies one. It must not display raw upstream HTML error pages. Share these diagnostics with DevOps so they can correlate them with ingress and container logs.
 
+Admin users can open **Admin → Diagnostics** for a read-only SPARC/database check, Jira configuration and scheduled-sync settings, and the five latest Jira Actuals sync records. The page can download a JSON report that combines those server checks with up to 20 recent HTTP 5xx/network failures recorded locally in that browser. The report omits credentials, request bodies, and query-string values. API request logs include a request ID, method, route, status, and duration; match a displayed request reference to container logs when available. Gateway-generated failures may not reach the app and therefore may only appear in ingress logs.
+
 ## Stage And Production Promotion
 
 `develop` is the stage deployment branch. Production is deployed from the separate branch configured by DevOps. A production promotion must move the exact stage-tested commit SHA to that branch; do not rebuild production from an untested working tree or add production-only code changes.

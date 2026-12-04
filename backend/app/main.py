@@ -2,6 +2,8 @@ from contextlib import asynccontextmanager
 import json
 import logging
 from pathlib import Path
+from time import perf_counter
+from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,6 +20,12 @@ from app.services.jira_auto_sync import start_jira_auto_sync_scheduler, stop_jir
 
 settings = get_settings()
 logger = logging.getLogger("sparc")
+if not logger.handlers:
+    request_log_handler = logging.StreamHandler()
+    request_log_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+    logger.addHandler(request_log_handler)
+logger.setLevel(logging.INFO)
+logger.propagate = False
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 STATIC_VERSION_FILE = STATIC_DIR / "app-version.json"
 NO_STORE_HEADERS = {"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"}
@@ -38,10 +46,12 @@ async def lifespan(app: FastAPI):
         settings.seed_on_startup,
     )
     jira_auto_sync_task = start_jira_auto_sync_scheduler(SessionLocal, settings)
+    app.state.jira_auto_sync_task = jira_auto_sync_task
     try:
         yield
     finally:
         await stop_jira_auto_sync_scheduler(jira_auto_sync_task)
+        app.state.jira_auto_sync_task = None
 
 
 app = FastAPI(title=settings.app_name, lifespan=lifespan)
@@ -73,6 +83,47 @@ def readiness() -> dict[str, str]:
     except SQLAlchemyError:
         raise HTTPException(status_code=503, detail={"status": "not_ready"})
     return {"status": "ready"}
+
+
+@app.middleware("http")
+async def log_api_request_diagnostics(request, call_next):
+    if not request.url.path.startswith("/api/"):
+        return await call_next(request)
+
+    incoming_request_id = request.headers.get("x-request-id", "")
+    safe_request_id = len(incoming_request_id) <= 128 and all(
+        character.isalnum() or character in "._:-" for character in incoming_request_id
+    )
+    request_id = incoming_request_id if incoming_request_id and safe_request_id else uuid4().hex
+    started = perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception:
+        duration_ms = round((perf_counter() - started) * 1000, 1)
+        logger.exception(
+            "API request failed request_id=%s method=%s path=%s status=500 duration_ms=%s",
+            request_id,
+            request.method,
+            request.url.path,
+            duration_ms,
+        )
+        return JSONResponse(
+            {"detail": "Internal server error"},
+            status_code=500,
+            headers={"X-Request-ID": request_id},
+        )
+
+    duration_ms = round((perf_counter() - started) * 1000, 1)
+    response.headers["X-Request-ID"] = request_id
+    logger.info(
+        "API request completed request_id=%s method=%s path=%s status=%s duration_ms=%s",
+        request_id,
+        request.method,
+        request.url.path,
+        response.status_code,
+        duration_ms,
+    )
+    return response
 
 
 @app.get("/api/app-version", include_in_schema=False)
