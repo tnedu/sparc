@@ -2,12 +2,22 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
-from app.schemas import DashboardLaborMixResponse, DashboardSummaryResponse, DashboardWorkTypeRowResponse, ProductSummaryRowResponse
-from app.services.aggregations import dashboard_labor_mix, dashboard_products, dashboard_summary, dashboard_work_type_breakdown
+from app.schemas import DashboardLaborMixResponse, DashboardOverviewResponse, DashboardSummaryResponse, DashboardWorkTypeRowResponse, ProductSummaryRowResponse
+from app.services.aggregations import dashboard_labor_mix, dashboard_overview, dashboard_products, dashboard_summary, dashboard_work_type_breakdown
 from app.services.access_control import AuthenticatedUser
 from app.services.auth import current_user
 
 router = APIRouter(prefix="/dashboard", tags=["dashboard"])
+
+
+@router.get("/overview", response_model=DashboardOverviewResponse)
+def get_dashboard_overview(
+    fiscal_year: int = 2027,
+    month_sequence: int | None = Query(default=None, ge=1, le=12),
+    db: Session = Depends(get_db),
+    user: AuthenticatedUser = Depends(current_user),
+) -> dict[str, object]:
+    return dashboard_overview(db, fiscal_year, month_sequence, user)
 
 
 @router.get("/summary", response_model=DashboardSummaryResponse)

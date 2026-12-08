@@ -674,6 +674,13 @@ class ProductSummaryRowResponse(BaseModel):
     forecast_consumed_percent: float | None
 
 
+class DashboardOverviewResponse(BaseModel):
+    summary: DashboardSummaryResponse
+    products: list[ProductSummaryRowResponse]
+    work_types: list[DashboardWorkTypeRowResponse]
+    labor_mix: DashboardLaborMixResponse
+
+
 class ProductSummaryResponse(BaseModel):
     product: ProductResponse
     fiscal_year: int

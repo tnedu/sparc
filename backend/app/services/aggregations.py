@@ -1,7 +1,7 @@
 from collections import defaultdict
 from decimal import Decimal
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select, union
 from sqlalchemy.orm import Session, joinedload
 
 from app.models import ActualEntry, Bucket, FiscalMonth, ForecastEntry, Product, ProductBudget, ProductTeamMember, TeamMember
@@ -206,6 +206,83 @@ def _budget_metrics(budget_amount: Decimal | float, projected_spend: Decimal | f
     }
 
 
+def _aggregate_dashboard_entries(
+    db: Session,
+    entry_model: type[ForecastEntry] | type[ActualEntry],
+    fiscal_year: int,
+    *,
+    dimensions: tuple[object, ...],
+    product_ids: set[int] | None = None,
+    month_sequence: int | None = None,
+) -> list[tuple[object, ...]]:
+    statement = (
+        select(
+            *dimensions,
+            func.coalesce(func.sum(entry_model.hours), 0).label("hours"),
+            func.coalesce(func.sum(func.round(entry_model.hours * TeamMember.bill_rate, 2)), 0).label("cost"),
+            func.count(func.distinct(case((entry_model.hours > 0, entry_model.team_member_id)))).label("resource_count"),
+        )
+        .select_from(entry_model)
+        .join(entry_model.fiscal_month)
+        .join(entry_model.team_member)
+        .where(FiscalMonth.fiscal_year == fiscal_year)
+    )
+    if product_ids is not None:
+        if not product_ids:
+            return []
+        statement = statement.where(entry_model.product_id.in_(product_ids))
+    if month_sequence is not None:
+        statement = statement.where(FiscalMonth.sequence == month_sequence)
+    return list(db.execute(statement.group_by(*dimensions)).all())
+
+
+def _dashboard_member_counts(
+    db: Session,
+    fiscal_year: int,
+    product_ids: set[int] | None,
+    month_sequence: int | None,
+) -> dict[int, int]:
+    forecast_members = (
+        select(ForecastEntry.product_id.label("product_id"), ForecastEntry.team_member_id.label("team_member_id"))
+        .join(ForecastEntry.fiscal_month)
+        .where(FiscalMonth.fiscal_year == fiscal_year)
+    )
+    actual_members = (
+        select(ActualEntry.product_id.label("product_id"), ActualEntry.team_member_id.label("team_member_id"))
+        .join(ActualEntry.fiscal_month)
+        .where(FiscalMonth.fiscal_year == fiscal_year)
+    )
+    if product_ids is not None:
+        if not product_ids:
+            return {}
+        forecast_members = forecast_members.where(ForecastEntry.product_id.in_(product_ids))
+        actual_members = actual_members.where(ActualEntry.product_id.in_(product_ids))
+    if month_sequence is not None:
+        forecast_members = forecast_members.where(FiscalMonth.sequence == month_sequence)
+        actual_members = actual_members.where(FiscalMonth.sequence == month_sequence)
+
+    assigned_members = select(
+        ProductTeamMember.product_id.label("product_id"),
+        ProductTeamMember.team_member_id.label("team_member_id"),
+    ).where(ProductTeamMember.status == "active")
+    if product_ids is not None:
+        assigned_members = assigned_members.where(ProductTeamMember.product_id.in_(product_ids))
+
+    unique_members = union(forecast_members, actual_members, assigned_members).subquery()
+    return {
+        product_id: count
+        for product_id, count in db.execute(
+            select(unique_members.c.product_id, func.count()).group_by(unique_members.c.product_id)
+        ).all()
+    }
+
+
+def _decimal_number(value: object) -> Decimal:
+    if isinstance(value, Decimal):
+        return value
+    return Decimal(str(value or 0))
+
+
 def dashboard_products(
     db: Session,
     fiscal_year: int,
@@ -215,42 +292,84 @@ def dashboard_products(
     redact_for_user: bool = True,
 ) -> list[dict[str, object]]:
     product_scope = _product_scope_ids(db, user)
+    if product_scope is not None and not product_scope:
+        return []
+
     product_statement = select(Product).order_by(Product.name)
     if product_scope is not None:
-        if not product_scope:
-            return []
         product_statement = product_statement.where(Product.id.in_(product_scope))
     products = db.scalars(product_statement).all()
     buckets = db.scalars(select(Bucket).order_by(Bucket.id)).all()
-    forecasts = _forecast_entries(db, fiscal_year, product_ids=product_scope, month_sequence=month_sequence)
-    actuals = _actual_entries(db, fiscal_year, product_ids=product_scope, month_sequence=month_sequence)
     budgets = product_budget_map(db, fiscal_year)
 
-    forecasts_by_product: dict[int, list[ForecastEntry]] = defaultdict(list)
-    actuals_by_product: dict[int, list[ActualEntry]] = defaultdict(list)
-    assignments_by_product: dict[int, set[int]] = defaultdict(set)
+    dimensions = (ForecastEntry.product_id, ForecastEntry.bucket_id)
+    forecast_rows = _aggregate_dashboard_entries(
+        db,
+        ForecastEntry,
+        fiscal_year,
+        dimensions=dimensions,
+        product_ids=product_scope,
+        month_sequence=month_sequence,
+    )
+    actual_rows = _aggregate_dashboard_entries(
+        db,
+        ActualEntry,
+        fiscal_year,
+        dimensions=(ActualEntry.product_id, ActualEntry.bucket_id),
+        product_ids=product_scope,
+        month_sequence=month_sequence,
+    )
 
-    for entry in forecasts:
-        forecasts_by_product[entry.product_id].append(entry)
-    for entry in actuals:
-        actuals_by_product[entry.product_id].append(entry)
-    assignment_statement = select(ProductTeamMember).where(ProductTeamMember.status == "active")
-    if product_scope is not None:
-        if product_scope:
-            assignment_statement = assignment_statement.where(ProductTeamMember.product_id.in_(product_scope))
-        else:
-            return []
-    for assignment in db.scalars(assignment_statement).all():
-        assignments_by_product[assignment.product_id].add(assignment.team_member_id)
+    def indexed(rows: list[tuple[object, ...]]) -> dict[tuple[int, int], tuple[Decimal, Decimal]]:
+        return {
+            (int(row[0]), int(row[1])): (_decimal_number(row[2]), _decimal_number(row[3]))
+            for row in rows
+        }
+
+    forecasts_by_product_bucket = indexed(forecast_rows)
+    actuals_by_product_bucket = indexed(actual_rows)
+    member_counts = _dashboard_member_counts(db, fiscal_year, product_scope, month_sequence)
 
     rows: list[dict[str, object]] = []
     for product in products:
-        product_forecasts = forecasts_by_product[product.id]
-        product_actuals = actuals_by_product[product.id]
-        team_member_ids = {entry.team_member_id for entry in product_forecasts}
-        team_member_ids.update(entry.team_member_id for entry in product_actuals)
-        team_member_ids.update(assignments_by_product[product.id])
-        metrics = _metric_totals(product_forecasts, product_actuals)
+        bucket_totals = []
+        forecast_hours = Decimal("0")
+        actual_hours = Decimal("0")
+        forecast_cost = Decimal("0")
+        actual_cost = Decimal("0")
+        for bucket in buckets:
+            bucket_forecast_hours, bucket_forecast_cost = forecasts_by_product_bucket.get(
+                (product.id, bucket.id), (Decimal("0"), Decimal("0"))
+            )
+            bucket_actual_hours, bucket_actual_cost = actuals_by_product_bucket.get(
+                (product.id, bucket.id), (Decimal("0"), Decimal("0"))
+            )
+            forecast_hours += bucket_forecast_hours
+            actual_hours += bucket_actual_hours
+            forecast_cost += bucket_forecast_cost
+            actual_cost += bucket_actual_cost
+            bucket_totals.append(
+                {
+                    "bucket_id": bucket.id,
+                    "bucket": bucket.name,
+                    "bucket_code": bucket.code,
+                    "forecast_hours": round_hours(bucket_forecast_hours),
+                    "actual_hours": round_hours(bucket_actual_hours),
+                    "forecast_cost": round(float(bucket_forecast_cost), 2),
+                    "actual_cost": round(float(bucket_actual_cost), 2),
+                }
+            )
+
+        metrics = {
+            "forecasted_hours": round_hours(forecast_hours),
+            "forecasted_cost": round(float(forecast_cost), 2),
+            "fytd_hours": round_hours(actual_hours),
+            "fytd_cost": round(float(actual_cost), 2),
+            "remaining_hours": round_hours(forecast_hours - actual_hours),
+            "remaining_cost": round(float(forecast_cost - actual_cost), 2),
+            "variance_hours": round_hours(actual_hours - forecast_hours),
+            "variance_cost": round(float(actual_cost - forecast_cost), 2),
+        }
         budget_metrics = _budget_metrics(budgets.get(product.id, Decimal("0")), metrics["forecasted_cost"])
         rows.append(
             {
@@ -258,10 +377,10 @@ def dashboard_products(
                 "product": product.name,
                 "product_slug": product_url_slug(product),
                 "jira_space_key": product.jira_space_key,
-                "team_members": len(team_member_ids),
+                "team_members": member_counts.get(product.id, 0),
                 **budget_metrics,
                 **metrics,
-                "bucket_totals": _bucket_total_rows(buckets, product_forecasts, product_actuals),
+                "bucket_totals": bucket_totals,
                 "forecast_consumed_percent": round(
                     (metrics["fytd_hours"] / metrics["forecasted_hours"] * 100)
                     if metrics["forecasted_hours"]
@@ -278,6 +397,15 @@ def dashboard_products(
 
 def dashboard_summary(db: Session, fiscal_year: int, user: AuthenticatedUser | None = None) -> dict[str, object]:
     rows = dashboard_products(db, fiscal_year, user=user, redact_for_user=False)
+    return _dashboard_summary_from_products(db, fiscal_year, rows, user)
+
+
+def _dashboard_summary_from_products(
+    db: Session,
+    fiscal_year: int,
+    rows: list[dict[str, object]],
+    user: AuthenticatedUser | None,
+) -> dict[str, object]:
     summary = {
         "fiscal_year": fiscal_year,
         "product_count": len(rows),
@@ -305,6 +433,30 @@ def dashboard_summary(db: Session, fiscal_year: int, user: AuthenticatedUser | N
     return _redact_dashboard_summary_hours(summary, user)
 
 
+def dashboard_overview(
+    db: Session,
+    fiscal_year: int,
+    month_sequence: int | None = None,
+    user: AuthenticatedUser | None = None,
+) -> dict[str, object]:
+    products = dashboard_products(db, fiscal_year, month_sequence, user, redact_for_user=False)
+    full_year_products = products if month_sequence is None else dashboard_products(
+        db,
+        fiscal_year,
+        user=user,
+        redact_for_user=False,
+    )
+    summary = _dashboard_summary_from_products(db, fiscal_year, full_year_products, user)
+    _redact_dashboard_product_labor_details(products, user)
+    _redact_dashboard_product_hours(products, user)
+    return {
+        "summary": summary,
+        "products": products,
+        "work_types": dashboard_work_type_breakdown(db, fiscal_year, month_sequence, user),
+        "labor_mix": dashboard_labor_mix(db, fiscal_year, month_sequence, user),
+    }
+
+
 def dashboard_work_type_breakdown(
     db: Session,
     fiscal_year: int,
@@ -313,32 +465,94 @@ def dashboard_work_type_breakdown(
 ) -> list[dict[str, object]]:
     buckets = db.scalars(select(Bucket).order_by(Bucket.id)).all()
     product_scope = _product_scope_ids(db, user)
-    forecasts = _forecast_entries(db, fiscal_year, product_ids=product_scope, month_sequence=month_sequence)
-    actuals = _actual_entries(db, fiscal_year, product_ids=product_scope, month_sequence=month_sequence)
-    by_bucket: dict[int, dict[str, Decimal | float]] = defaultdict(
-        lambda: {"forecast_hours": Decimal("0"), "actual_hours": Decimal("0"), "forecast_cost": 0.0, "actual_cost": 0.0}
-    )
-
-    for entry in forecasts:
-        by_bucket[entry.bucket_id]["forecast_hours"] += entry.hours
-        by_bucket[entry.bucket_id]["forecast_cost"] += calculate_cost(entry.hours, entry.team_member.bill_rate)
-    for entry in actuals:
-        by_bucket[entry.bucket_id]["actual_hours"] += entry.hours
-        by_bucket[entry.bucket_id]["actual_cost"] += calculate_cost(entry.hours, entry.team_member.bill_rate)
+    forecast_by_bucket = {
+        int(row[0]): (_decimal_number(row[1]), _decimal_number(row[2]))
+        for row in _aggregate_dashboard_entries(
+            db,
+            ForecastEntry,
+            fiscal_year,
+            dimensions=(ForecastEntry.bucket_id,),
+            product_ids=product_scope,
+            month_sequence=month_sequence,
+        )
+    }
+    actual_by_bucket = {
+        int(row[0]): (_decimal_number(row[1]), _decimal_number(row[2]))
+        for row in _aggregate_dashboard_entries(
+            db,
+            ActualEntry,
+            fiscal_year,
+            dimensions=(ActualEntry.bucket_id,),
+            product_ids=product_scope,
+            month_sequence=month_sequence,
+        )
+    }
 
     rows = [
         {
             "bucket_id": bucket.id,
             "bucket": bucket.name,
             "bucket_code": bucket.code,
-            "forecast_hours": round_hours(by_bucket[bucket.id]["forecast_hours"]),
-            "actual_hours": round_hours(by_bucket[bucket.id]["actual_hours"]),
-            "forecast_cost": round(float(by_bucket[bucket.id]["forecast_cost"]), 2),
-            "actual_cost": round(float(by_bucket[bucket.id]["actual_cost"]), 2),
+            "forecast_hours": round_hours(forecast_by_bucket.get(bucket.id, (Decimal("0"), Decimal("0")))[0]),
+            "actual_hours": round_hours(actual_by_bucket.get(bucket.id, (Decimal("0"), Decimal("0")))[0]),
+            "forecast_cost": round(float(forecast_by_bucket.get(bucket.id, (Decimal("0"), Decimal("0")))[1]), 2),
+            "actual_cost": round(float(actual_by_bucket.get(bucket.id, (Decimal("0"), Decimal("0")))[1]), 2),
         }
         for bucket in buckets
     ]
     return _redact_dashboard_work_type_hours(rows, user)
+
+
+def _aggregate_labor_dimension(
+    db: Session,
+    entry_model: type[ForecastEntry] | type[ActualEntry],
+    fiscal_year: int,
+    product_scope: set[int] | None,
+    month_sequence: int | None,
+    dimension: object,
+) -> dict[str, dict[str, Decimal | int]]:
+    return {
+        str(row[0] or "Unspecified"): {
+            "hours": _decimal_number(row[1]),
+            "cost": _decimal_number(row[2]),
+            "resource_count": int(row[3]),
+        }
+        for row in _aggregate_dashboard_entries(
+            db,
+            entry_model,
+            fiscal_year,
+            dimensions=(dimension,),
+            product_ids=product_scope,
+            month_sequence=month_sequence,
+        )
+    }
+
+
+def _combined_labor_dimension_rows(
+    dimension_name: str,
+    forecast: dict[str, dict[str, Decimal | int]],
+    actual: dict[str, dict[str, Decimal | int]],
+) -> list[dict[str, object]]:
+    rows = []
+    for label in set(forecast) | set(actual):
+        forecast_values = forecast.get(label, {"hours": Decimal("0"), "cost": Decimal("0"), "resource_count": 0})
+        actual_values = actual.get(label, {"hours": Decimal("0"), "cost": Decimal("0"), "resource_count": 0})
+        row = {
+            dimension_name: label,
+            "forecast_hours": round_hours(forecast_values["hours"]),
+            "actual_hours": round_hours(actual_values["hours"]),
+            "forecast_cost": round(float(forecast_values["cost"]), 2),
+            "actual_cost": round(float(actual_values["cost"]), 2),
+            "forecast_resource_count": int(forecast_values["resource_count"]),
+            "actual_resource_count": int(actual_values["resource_count"]),
+        }
+        if row["forecast_hours"] or row["actual_hours"] or row["forecast_resource_count"] or row["actual_resource_count"]:
+            rows.append(row)
+    return sorted(
+        rows,
+        key=lambda row: (row["forecast_resource_count"], row["forecast_hours"], row["actual_hours"]),
+        reverse=True,
+    )
 
 
 def dashboard_labor_mix(
@@ -348,55 +562,14 @@ def dashboard_labor_mix(
     user: AuthenticatedUser | None = None,
 ) -> dict[str, list[dict[str, object]]]:
     product_scope = _product_scope_ids(db, user)
-    forecasts = _forecast_entries(db, fiscal_year, product_ids=product_scope, month_sequence=month_sequence)
-    actuals = _actual_entries(db, fiscal_year, product_ids=product_scope, month_sequence=month_sequence)
-    hire_types: dict[str, dict[str, object]] = defaultdict(
-        lambda: {
-            "forecast_hours": Decimal("0"),
-            "actual_hours": Decimal("0"),
-            "forecast_cost": 0.0,
-            "actual_cost": 0.0,
-            "forecast_member_ids": set(),
-            "actual_member_ids": set(),
-        }
-    )
-    roles: dict[str, dict[str, object]] = defaultdict(
-        lambda: {
-            "forecast_hours": Decimal("0"),
-            "actual_hours": Decimal("0"),
-            "forecast_cost": 0.0,
-            "actual_cost": 0.0,
-            "forecast_member_ids": set(),
-            "actual_member_ids": set(),
-        }
-    )
-
-    for entry in forecasts:
-        employment_type = entry.team_member.employment_type or "Unspecified"
-        role = entry.team_member.role or "Unspecified"
-        cost = calculate_cost(entry.hours, entry.team_member.bill_rate)
-        hire_types[employment_type]["forecast_hours"] += entry.hours
-        hire_types[employment_type]["forecast_cost"] += cost
-        roles[role]["forecast_hours"] += entry.hours
-        roles[role]["forecast_cost"] += cost
-        if entry.hours > 0:
-            hire_types[employment_type]["forecast_member_ids"].add(entry.team_member_id)
-            roles[role]["forecast_member_ids"].add(entry.team_member_id)
-    for entry in actuals:
-        employment_type = entry.team_member.employment_type or "Unspecified"
-        role = entry.team_member.role or "Unspecified"
-        cost = calculate_cost(entry.hours, entry.team_member.bill_rate)
-        hire_types[employment_type]["actual_hours"] += entry.hours
-        hire_types[employment_type]["actual_cost"] += cost
-        roles[role]["actual_hours"] += entry.hours
-        roles[role]["actual_cost"] += cost
-        if entry.hours > 0:
-            hire_types[employment_type]["actual_member_ids"].add(entry.team_member_id)
-            roles[role]["actual_member_ids"].add(entry.team_member_id)
+    forecast_hire_types = _aggregate_labor_dimension(db, ForecastEntry, fiscal_year, product_scope, month_sequence, TeamMember.employment_type)
+    actual_hire_types = _aggregate_labor_dimension(db, ActualEntry, fiscal_year, product_scope, month_sequence, TeamMember.employment_type)
+    forecast_roles = _aggregate_labor_dimension(db, ForecastEntry, fiscal_year, product_scope, month_sequence, TeamMember.role)
+    actual_roles = _aggregate_labor_dimension(db, ActualEntry, fiscal_year, product_scope, month_sequence, TeamMember.role)
 
     labor_mix = {
-        "hire_types": _labor_mix_rows(hire_types, "employment_type"),
-        "roles": _labor_mix_rows(roles, "role")[:5],
+        "hire_types": _combined_labor_dimension_rows("employment_type", forecast_hire_types, actual_hire_types),
+        "roles": _combined_labor_dimension_rows("role", forecast_roles, actual_roles)[:5],
     }
     return _redact_dashboard_labor_mix_hours(labor_mix, user)
 
@@ -701,23 +874,21 @@ def _dashboard_team_member_count(db: Session, fiscal_year: int, user: Authentica
         return db.scalar(select(func.count()).select_from(TeamMember).where(TeamMember.status == "active")) or 0
     if not product_scope:
         return 0
-    member_ids: set[int] = set()
-    member_ids.update(
-        db.scalars(
-            select(ForecastEntry.team_member_id)
-            .join(ForecastEntry.fiscal_month)
-            .where(FiscalMonth.fiscal_year == fiscal_year, ForecastEntry.product_id.in_(product_scope))
-        ).all()
+    forecast_members = (
+        select(ForecastEntry.team_member_id.label("team_member_id"))
+        .join(ForecastEntry.fiscal_month)
+        .where(FiscalMonth.fiscal_year == fiscal_year, ForecastEntry.product_id.in_(product_scope))
     )
-    member_ids.update(
-        db.scalars(
-            select(ActualEntry.team_member_id)
-            .join(ActualEntry.fiscal_month)
-            .where(FiscalMonth.fiscal_year == fiscal_year, ActualEntry.product_id.in_(product_scope))
-        ).all()
+    actual_members = (
+        select(ActualEntry.team_member_id.label("team_member_id"))
+        .join(ActualEntry.fiscal_month)
+        .where(FiscalMonth.fiscal_year == fiscal_year, ActualEntry.product_id.in_(product_scope))
     )
-    member_ids.update(db.scalars(select(ProductTeamMember.team_member_id).where(ProductTeamMember.product_id.in_(product_scope))).all())
-    return len(member_ids)
+    assigned_members = select(ProductTeamMember.team_member_id.label("team_member_id")).where(
+        ProductTeamMember.product_id.in_(product_scope)
+    )
+    unique_members = union(forecast_members, actual_members, assigned_members).subquery()
+    return int(db.scalar(select(func.count()).select_from(unique_members)) or 0)
 
 
 def _can_view_product(user: AuthenticatedUser | None, product: Product) -> bool:

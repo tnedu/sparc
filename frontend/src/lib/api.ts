@@ -9,6 +9,7 @@ import type {
   Bucket,
   BucketDistributionRow,
   DashboardLaborMix,
+  DashboardOverview,
   DashboardSummary,
   DashboardWorkTypeRow,
   DeliveryFlowIssue,
@@ -293,6 +294,8 @@ export const api = {
     return upload<AdminDataImportResult>(`/api/admin-data/import${params.toString() ? `?${params.toString()}` : ""}`, formData);
   },
   dashboardSummary: (fiscalYear = DEFAULT_FISCAL_YEAR) => request<DashboardSummary>(`/api/dashboard/summary?fiscal_year=${fiscalYear}`),
+  dashboardOverview: (fiscalYear = DEFAULT_FISCAL_YEAR, params: DashboardScopeParams = {}) =>
+    request<DashboardOverview>(`/api/dashboard/overview?${dashboardQuery(fiscalYear, params)}`),
   dashboardProducts: (fiscalYear = DEFAULT_FISCAL_YEAR, params: DashboardScopeParams = {}) =>
     request<ProductSummaryRow[]>(`/api/dashboard/products?${dashboardQuery(fiscalYear, params)}`),
   dashboardWorkTypes: (fiscalYear = DEFAULT_FISCAL_YEAR, params: DashboardScopeParams = {}) =>

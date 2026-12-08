@@ -61,17 +61,12 @@ export function DashboardPage() {
     async function loadData() {
       setError(null);
       const scopeParams = dashboardScopeParams(selectedScope);
-      const [summaryResult, productsResult, workTypeResult, laborMixResult] = await Promise.all([
-        fullLoad ? api.dashboardSummary(fiscalYear) : Promise.resolve(null),
-        api.dashboardProducts(fiscalYear, scopeParams),
-        api.dashboardWorkTypes(fiscalYear, scopeParams),
-        api.dashboardLaborMix(fiscalYear, scopeParams),
-      ]);
+      const overview = await api.dashboardOverview(fiscalYear, scopeParams);
       if (cancelled) return;
-      if (summaryResult) setSummary(summaryResult);
-      setProducts(productsResult);
-      setWorkTypes(workTypeResult);
-      setLaborMix(laborMixResult);
+      setSummary(overview.summary);
+      setProducts(overview.products);
+      setWorkTypes(overview.work_types);
+      setLaborMix(overview.labor_mix);
       loadedFiscalYearRef.current = fiscalYear;
     }
 

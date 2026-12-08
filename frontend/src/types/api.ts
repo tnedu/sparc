@@ -173,6 +173,13 @@ export interface DashboardLaborMix {
   }>;
 }
 
+export interface DashboardOverview {
+  summary: DashboardSummary;
+  products: ProductSummaryRow[];
+  work_types: DashboardWorkTypeRow[];
+  labor_mix: DashboardLaborMix;
+}
+
 export interface SystemScanResult {
   fiscal_year: number;
   generated_at: string;
